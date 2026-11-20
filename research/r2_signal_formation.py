@@ -178,10 +178,34 @@ def _baseline(vals: list[float]) -> float:
     return lo[len(lo) // 2]
 
 
-def measures(series: dict[str, float]) -> dict:
+# Absolute floors, in each source's own units, set from observed magnitudes
+# rather than chosen. See FLOOR note in measures().
+FLOORS = {"gdelt": 0.01, "wikipedia": 50.0}
+
+
+def measures(series: dict[str, float], source: str = "") -> dict:
     pts = _norm(series)
     if len(pts) < 14:
         return {}
+    # ── THE ABSOLUTE FLOOR ─────────────────────────────────────────────────
+    # Discovered, not chosen. v2 scored the dormant control HIGHEST of every
+    # case (0.454 on GDELT) because resistance is a ratio against the signal's
+    # own baseline, and when that baseline is noise the ratio is meaningless.
+    #
+    # Observed GDELT medians: esperanto 0.0009, naira-as-phrase 0.0033, against
+    # world cup 0.875 and inflation 1.94 — three orders of magnitude apart. The
+    # bottom two are the metric's noise floor, and dividing noise by noise
+    # produces whatever you like.
+    #
+    # So a relative measure may only be computed above an absolute presence.
+    # This is the missing half of the canon's "minimum coherence threshold":
+    # it is not one test but two, and the absolute one comes first.
+    raw = [v for _, v in sorted(series.items())]
+    med = sorted(raw)[len(raw) // 2]
+    floor = FLOORS.get(source, 0.0)
+    if med < floor:
+        return {"below_floor": True, "median": round(med, 5), "floor": floor, "days": len(raw)}
+
     vals = [v for _, v in pts]
     base = _baseline(vals)
     peak = max(vals)
@@ -206,20 +230,43 @@ def measures(series: dict[str, float]) -> dict:
     else:
         decay = 0.0
 
-    # Resistance to disappearance — the canon's definition of the global score,
-    # which it never computes. Three things have to be true at once for a
-    # signal to be refusing to vanish:
-    #
-    #   it is still here          (current level against its own peak)
-    #   it has been here a while  (persistence)
-    #   it is not in free fall    (1 - decay)
-    #
-    # Multiplied rather than averaged, deliberately: an average lets a signal
-    # score well on two terms while failing the third, and a thing that is
-    # gone is gone however long it lasted or however high it got.
     current = sum(vals[-7:]) / 7 if len(vals) >= 7 else vals[-1]
     still_here = current / peak if peak else 0.0
-    resistance = still_here * persistence * (1.0 - max(0.0, min(1.0, decay)))
+
+    # resistance v1 - KEPT BECAUSE IT FAILED.
+    # Peak-anchored and multiplicative. Every case scored 0.000-0.008 and the
+    # dormant control outscored the Macro example, so it does not discriminate.
+    # It stays in the output as the comparison that justifies v2: a formula
+    # tried and abandoned is worth more in the record than one never written.
+    resistance_v1 = round(still_here * persistence * (1.0 - max(0.0, min(1.0, decay))), 4)
+
+    # resistance v2 - anchored to the signal's own quiet level.
+    #
+    # The canon defines the global score as "resistance to disappearance" and
+    # never computes it. v1 read that as nearness to peak, which is wrong:
+    # measuring against the peak scores everything on how far it has fallen, so
+    # a one-day event and a steady national concern both land near zero.
+    #
+    # Refusing to vanish is staying meaningfully above YOUR OWN quiet level and
+    # still being there now. Two readable terms:
+    #
+    #   sustain   how much of the window sat at 1.5x baseline or more
+    #   present   whether it is still at that level most recently
+    #
+    # The three shapes separate by construction, which is the test:
+    #   dormant  never reaches 1.5x       -> sustain ~0 -> low
+    #   event    reaches it, then leaves  -> present ~0 -> low
+    #   macro    reaches it and stays     -> both high  -> high
+    #
+    # Dormant and event both score low for opposite reasons. That is correct:
+    # one never appeared, the other appeared and left.
+    LIFT = 1.5
+    lift = [v / base if base > 0 else 0.0 for v in vals]
+    sustain = sum(1 for l in lift if l >= LIFT) / len(lift)
+    tail_n = max(7, len(lift) // 10)
+    recent_lift = sum(lift[-tail_n:]) / tail_n
+    present = min(1.0, max(0.0, (recent_lift - 1.0) / (LIFT - 1.0)))
+    resistance = round(sustain * present, 4)
 
     return {
         "days": len(vals),
@@ -228,7 +275,10 @@ def measures(series: dict[str, float]) -> dict:
         "persistence": round(persistence, 4),
         "decay": round(max(0.0, decay), 4),
         "still_here": round(still_here, 4),
-        "resistance": round(resistance, 4),
+        "sustain": round(sustain, 4),
+        "present": round(present, 4),
+        "resistance": resistance,
+        "resistance_v1": resistance_v1,
         "max_velocity": round(max(vel) if vel else 0, 4),
         "max_acceleration": round(max(acc) if acc else 0, 4),
         "spikiness": round((peak / base) if base > 0 else float("inf"), 2),
@@ -272,6 +322,17 @@ CASES = [
         "expect": "Macro — persistent, high resistance. The canon's own example.",
     },
     {
+        # ⚠ ADDED AFTER THE FLOOR FINDING. "naira dollar" as a literal phrase
+        #   has a GDELT median of 0.0033 — below the floor — so the canon's own
+        #   flagship example failed not because the signal is absent but
+        #   because the query was too narrow. If this broader query clears the
+        #   floor, the lesson is about naming, not about the signal.
+        "id": "naira (broad)",
+        "wiki": "Nigerian_naira",
+        "gdelt": "naira",
+        "expect": "Same underlying signal, queried properly. Should clear the floor.",
+    },
+    {
         "id": "world cup",
         "wiki": "FIFA_World_Cup",
         "gdelt": "world cup",
@@ -303,24 +364,29 @@ def main() -> None:
         print(f"  {case['id']}")
         w = wiki_series(case["wiki"], START, END)
         g = gdelt_series(case["gdelt"])
-        mw = measures(w)
-        mg = measures(g)
+        mw = measures(w, "wikipedia")
+        mg = measures(g, "gdelt")
         coh = coherence(w, g)
-        rows.append({"case": case, "wiki": mw, "gdelt": mg, "coherence": coh})
+        rows.append({"case": case, "wiki": mw, "gdelt": mg, "coherence": coh,
+                     "_raw": {"wikipedia": w, "gdelt": g}})
         print(f"    wikipedia {len(w):4} days   gdelt {len(g):4} days   coherence r={coh}")
 
     print("\n" + "=" * 78)
-    print(f"{'signal':<16}{'source':<11}{'persist':>9}{'decay':>8}{'still':>8}{'RESIST':>9}{'spiky':>8}")
+    print(f"{'signal':<16}{'source':<11}{'sustain':>9}{'present':>9}{'RESIST v2':>11}{'v1':>8}{'spiky':>8}")
     print("=" * 78)
     for r in rows:
         for name, m in (("wikipedia", r["wiki"]), ("gdelt", r["gdelt"])):
             if not m:
-                print(f"{r['case']['id']:<16}{name:<11}{'— no data —':>42}")
+                print(f"{r['case']['id']:<16}{name:<11}{'-- no data --':>44}")
+                continue
+            if m.get("below_floor"):
+                print(f"{r['case']['id']:<16}{name:<11}"
+                      f"{'BELOW FLOOR  median ' + str(m['median']) + ' < ' + str(m['floor']):>44}")
                 continue
             print(
                 f"{r['case']['id']:<16}{name:<11}"
-                f"{m['persistence']:>9.3f}{m['decay']:>8.3f}{m['still_here']:>8.3f}"
-                f"{m['resistance']:>9.3f}{m['spikiness']:>8.1f}"
+                f"{m['sustain']:>9.3f}{m['present']:>9.3f}"
+                f"{m['resistance']:>11.3f}{m['resistance_v1']:>8.3f}{m['spikiness']:>8.1f}"
             )
     print("=" * 78)
 
@@ -336,6 +402,66 @@ def main() -> None:
     print("\nEXPECTATIONS, WRITTEN BEFORE THE RUN")
     for c in CASES:
         print(f"  {c['id']:<16} {c['expect']}")
+
+    # ── THE FIELD VIEW ─────────────────────────────────────────────────────
+    # Why this section exists.
+    #
+    # Every measure above compares a signal to ITS OWN history, and that is a
+    # trap for exactly the class it was meant to capture. A persistent Macro
+    # signal IS its own baseline: its quiet level already contains its constant
+    # attention, so it can never be 1.5x itself, and it scores as if nothing is
+    # happening. "inflation" is the clearest case — flat against itself, and
+    # one of the largest things in the field.
+    #
+    # Persistence is therefore not measurable longitudinally. It needs an
+    # external reference: how large is this against everything else being
+    # observed, and how much does it move. Two axes, and the canon's classes
+    # fall out of them:
+    #
+    #                    moves little          moves a lot
+    #   large in field   MACRO                 EVENT
+    #   small in field   DORMANT               MICRO
+    #
+    # This is a structural conclusion, not a tuning fix: Strength must be
+    # computed cross-sectionally as well as over time.
+    print()
+    print("THE FIELD VIEW - each signal against the others, not against itself")
+    print(f"{'signal':<16}{'source':<11}{'level vs field':>16}{'variation':>11}  class")
+    print("-" * 78)
+    for src in ("wikipedia", "gdelt"):
+        meds = {}
+        for r in rows:
+            series = r["_raw"][src]
+            if not series:
+                continue
+            v = sorted(series.values())
+            med = v[len(v) // 2]
+            # The floor applies here too. A series in the noise band has a
+            # meaningless coefficient of variation, which is what made the
+            # dormant control read as MICRO rather than DORMANT.
+            if med < FLOORS.get(src, 0.0):
+                continue
+            meds[r["case"]["id"]] = med
+        if not meds:
+            continue
+        field = sorted(meds.values())[len(meds) // 2] or 1.0
+        for r in rows:
+            cid = r["case"]["id"]
+            if cid not in meds:
+                continue
+            series = r["_raw"][src]
+            vals = sorted(series.values())
+            mean = sum(vals) / len(vals)
+            sd = (sum((x - mean) ** 2 for x in vals) / len(vals)) ** 0.5
+            cv = sd / mean if mean else 0.0
+            rel = meds[cid] / field
+            big, movey = rel >= 1.0, cv >= 0.6
+            klass = ("EVENT" if movey else "MACRO") if big else ("MICRO" if movey else "DORMANT")
+            print(f"{cid:<16}{src:<11}{rel:>16.3f}{cv:>11.3f}  {klass}")
+    print("-" * 78)
+
+    for r in rows:
+        r.pop("_raw", None)
 
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "r2_results.json")
     with open(out, "w", encoding="utf-8") as fh:
